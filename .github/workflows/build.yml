@@ -1,0 +1,223 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: 'microsoft'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '9.9.4'
+      - name: write the mod files
+        run: |
+          mkdir -p .
+          cat > settings.gradle <<'END_OF_FILE'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'limbloss'
+          END_OF_FILE
+          mkdir -p .
+          cat > build.gradle <<'END_OF_FILE'
+          plugins {
+              id 'net.fabricmc.fabric-loom-remap' version '1.20-SNAPSHOT'
+          }
+          version = '1.0.0'
+          group = 'craffy.limbloss'
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.11'
+              mappings loom.officialMojangMappings()
+              modImplementation 'net.fabricmc:fabric-loader:0.20.1'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.141.7+1.21.11'
+          }
+          tasks.withType(JavaCompile).configureEach { options.release = 21 }
+          END_OF_FILE
+          mkdir -p .
+          cat > gradle.properties <<'END_OF_FILE'
+          org.gradle.jvmargs=-Xmx2G
+          END_OF_FILE
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'END_OF_FILE'
+          {
+            "schemaVersion": 1,
+            "id": "limbloss",
+            "version": "1.0.0",
+            "name": "Limb Loss",
+            "description": "Sneak-hit zombies, skeletons and players to tear off limbs.",
+            "license": "MIT",
+            "environment": "*",
+            "entrypoints": { "main": ["craffy.limbloss.LimbLoss"] },
+            "mixins": [ { "config": "limbloss.mixins.json", "environment": "client" } ],
+            "depends": { "minecraft": "~1.21.11", "fabricloader": ">=0.18.0", "fabric-api": "*", "java": ">=21" }
+          }
+          END_OF_FILE
+          mkdir -p src/main/resources
+          cat > src/main/resources/limbloss.mixins.json <<'END_OF_FILE'
+          {
+            "required": true,
+            "package": "craffy.limbloss.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["HumanoidModelMixin", "HumanoidRenderStateMixin", "LivingEntityRendererMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          END_OF_FILE
+          mkdir -p src/main/java/craffy/limbloss
+          cat > src/main/java/craffy/limbloss/LimbLoss.java <<'END_OF_FILE'
+          package craffy.limbloss;
+
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.attachment.v1.AttachmentRegistry;
+          import net.fabricmc.fabric.api.attachment.v1.AttachmentSyncPredicate;
+          import net.fabricmc.fabric.api.attachment.v1.AttachmentType;
+          import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
+          import net.minecraft.core.particles.BlockParticleOption;
+          import net.minecraft.core.particles.ParticleTypes;
+          import net.minecraft.network.codec.ByteBufCodecs;
+          import net.minecraft.resources.Identifier;
+          import net.minecraft.server.level.ServerLevel;
+          import net.minecraft.server.level.ServerPlayer;
+          import net.minecraft.sounds.SoundEvents;
+          import net.minecraft.sounds.SoundSource;
+          import net.minecraft.world.effect.MobEffectInstance;
+          import net.minecraft.world.effect.MobEffects;
+          import net.minecraft.world.entity.EntityType;
+          import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.entity.item.ItemEntity;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.Items;
+          import net.minecraft.world.level.block.Blocks;
+
+          public class LimbLoss implements ModInitializer {
+              public static final AttachmentType<Integer> LOST = AttachmentRegistry.create(
+                      Identifier.fromNamespaceAndPath("limbloss", "lost"),
+                      builder -> builder.syncWith(ByteBufCodecs.VAR_INT, AttachmentSyncPredicate.all()));
+
+              @Override
+              public void onInitialize() {
+                  ServerLivingEntityEvents.AFTER_DAMAGE.register((entity, source, base, taken, blocked) -> {
+                      if (blocked || taken <= 0) return;
+                      if (!(source.getEntity() instanceof ServerPlayer player)) return;
+                      if (!player.isShiftKeyDown() || !source.isDirect()) return;
+                      EntityType<?> type = entity.getType();
+                      if (type != EntityType.PLAYER && type != EntityType.ZOMBIE && type != EntityType.HUSK
+                              && type != EntityType.SKELETON && type != EntityType.STRAY) return;
+                      tear(entity, (ServerLevel) entity.level());
+                  });
+              }
+
+              private static void tear(LivingEntity entity, ServerLevel level) {
+                  int lost = entity.getAttachedOrElse(LOST, 0) + 1;
+                  entity.setAttached(LOST, lost);
+
+                  double x = entity.getX();
+                  double y = entity.getY() + 1.1;
+                  double z = entity.getZ();
+                  level.sendParticles(new BlockParticleOption(ParticleTypes.BLOCK, Blocks.REDSTONE_BLOCK.defaultBlockState()),
+                          x, y, z, 80, 0.25, 0.35, 0.25, 0.1);
+                  level.playSound(null, x, y, z, SoundEvents.SLIME_SQUISH, SoundSource.PLAYERS, 1.0f, 0.7f);
+
+                  ItemStack stack = new ItemStack(lost == 1 ? Items.ROTTEN_FLESH : lost == 2 ? Items.BONE : Items.ZOMBIE_HEAD);
+                  ItemEntity item = new ItemEntity(level, x, y, z, stack);
+                  item.setNeverPickUp();
+                  level.addFreshEntity(item);
+
+                  if (lost == 1) entity.addEffect(new MobEffectInstance(MobEffects.WEAKNESS, -1, 0));
+                  else if (lost == 2) entity.addEffect(new MobEffectInstance(MobEffects.SLOWNESS, -1, 2));
+                  else entity.kill(level);
+              }
+          }
+          END_OF_FILE
+          mkdir -p src/main/java/craffy/limbloss
+          cat > src/main/java/craffy/limbloss/LimbHolder.java <<'END_OF_FILE'
+          package craffy.limbloss;
+
+          public interface LimbHolder {
+              int limbloss$get();
+              void limbloss$set(int lost);
+          }
+          END_OF_FILE
+          mkdir -p src/main/java/craffy/limbloss/mixin
+          cat > src/main/java/craffy/limbloss/mixin/HumanoidRenderStateMixin.java <<'END_OF_FILE'
+          package craffy.limbloss.mixin;
+
+          import craffy.limbloss.LimbHolder;
+          import net.minecraft.client.renderer.entity.state.HumanoidRenderState;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.Unique;
+
+          @Mixin(HumanoidRenderState.class)
+          public class HumanoidRenderStateMixin implements LimbHolder {
+              @Unique private int limbloss$lost;
+              public int limbloss$get() { return limbloss$lost; }
+              public void limbloss$set(int lost) { limbloss$lost = lost; }
+          }
+          END_OF_FILE
+          mkdir -p src/main/java/craffy/limbloss/mixin
+          cat > src/main/java/craffy/limbloss/mixin/LivingEntityRendererMixin.java <<'END_OF_FILE'
+          package craffy.limbloss.mixin;
+
+          import craffy.limbloss.LimbHolder;
+          import craffy.limbloss.LimbLoss;
+          import net.minecraft.client.renderer.entity.LivingEntityRenderer;
+          import net.minecraft.client.renderer.entity.state.LivingEntityRenderState;
+          import net.minecraft.world.entity.LivingEntity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(LivingEntityRenderer.class)
+          public class LivingEntityRendererMixin {
+              @Inject(method = "extractRenderState(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/client/renderer/entity/state/LivingEntityRenderState;F)V", at = @At("TAIL"))
+              private void limbloss$extract(LivingEntity entity, LivingEntityRenderState state, float partialTick, CallbackInfo ci) {
+                  if (state instanceof LimbHolder holder) holder.limbloss$set(entity.getAttachedOrElse(LimbLoss.LOST, 0));
+              }
+          }
+          END_OF_FILE
+          mkdir -p src/main/java/craffy/limbloss/mixin
+          cat > src/main/java/craffy/limbloss/mixin/HumanoidModelMixin.java <<'END_OF_FILE'
+          package craffy.limbloss.mixin;
+
+          import craffy.limbloss.LimbHolder;
+          import net.minecraft.client.model.HumanoidModel;
+          import net.minecraft.client.model.geom.ModelPart;
+          import net.minecraft.client.renderer.entity.state.HumanoidRenderState;
+          import org.spongepowered.asm.mixin.Final;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.Shadow;
+          import org.spongepowered.asm.mixin.Unique;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(HumanoidModel.class)
+          public class HumanoidModelMixin {
+              @Shadow @Final public ModelPart head;
+              @Shadow @Final public ModelPart leftArm;
+              @Shadow @Final public ModelPart leftLeg;
+              @Unique private int limbloss$hidden;
+
+              // Models are shared between mobs, so parts hidden for one mob are shown again for the next.
+              @Inject(method = "setupAnim(Lnet/minecraft/client/renderer/entity/state/HumanoidRenderState;)V", at = @At("TAIL"))
+              private void limbloss$hide(HumanoidRenderState state, CallbackInfo ci) {
+                  int lost = ((LimbHolder) state).limbloss$get();
+                  if (lost >= 1) leftArm.visible = false; else if (limbloss$hidden >= 1) leftArm.visible = true;
+                  if (lost >= 2) leftLeg.visible = false; else if (limbloss$hidden >= 2) leftLeg.visible = true;
+                  if (lost >= 3) head.visible = false; else if (limbloss$hidden >= 3) head.visible = true;
+                  limbloss$hidden = lost;
+              }
+          }
+          END_OF_FILE
+      - name: build the jar
+        run: gradle build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LimbLoss-jar
+          path: build/libs/*.jar
